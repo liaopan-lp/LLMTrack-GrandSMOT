@@ -1,0 +1,70 @@
+# SMOT Dataset Semantic Annotation Tool Configuration
+
+# Model settings
+model:
+  name: "qwen3-vl:32b"
+  base_url: "http://localhost:11434"
+  timeout: 180  # seconds (increased for large model)
+  max_retries: 3
+
+# Data settings
+data:
+  root_dir: "D:/yujw_Projects/SMOT"
+  dataset_dir: "BenSMOT"  # 数据集目录
+  splits: ["train", "test"]  # 要处理的分割
+  # Folders to skip (not video data)
+  skip_folders:
+    - "Examples"
+    - "expanded_annotations"
+    - "__pycache__"
+    - ".git"
+    - ".idea"
+
+# Annotation settings
+annotation:
+  sample_frames: 5
+  language: "en"
+
+# Prompts
+prompts:
+  video_caption: |
+    You are an expert video annotator. Based on the provided video frames and the original caption, generate a more detailed and comprehensive description of the video scene.
+
+    Original caption: {original_caption}
+
+    Please provide an expanded description that includes:
+    1. Detailed environment and setting (location type, weather/lighting, background elements)
+    2. Appearance details of people/animals (clothing, physical features, posture)
+    3. Specific actions and their sequence (what happens step by step)
+    4. Object details and interactions (what objects are involved, how they are used)
+    5. Spatial relationships (where things are positioned relative to each other)
+
+    Requirements:
+    - Output ONLY the expanded description in English
+    - Keep the description factual and objective (describe what you see, not interpretations)
+    - Be detailed but concise (2-4 sentences)
+    - Do not include any preamble or explanation, just the description
+
+  instance_caption: |
+    You are an expert video annotator. Based on the provided video frames and the original instance caption, generate a more detailed description for this specific instance (object/person/animal).
+
+    Instance ID: {instance_id}
+    Original caption: {original_caption}
+
+    Please provide an expanded description that includes:
+    1. Detailed appearance (color, size, clothing/fur pattern, distinguishing features)
+    2. Position and movement in the scene (where they are, how they move)
+    3. Interactions with other objects/instances (what they do with others)
+    4. Temporal changes throughout the video (how their state/position changes)
+    5. Any distinctive characteristics or behaviors
+
+    Requirements:
+    - Output ONLY the expanded description in English
+    - Keep the description factual and objective
+    - Be detailed but concise (2-4 sentences)
+    - Do not include any preamble or explanation, just the description
+
+# Processing settings
+processing:
+  log_level: "INFO"
+  save_progress: true

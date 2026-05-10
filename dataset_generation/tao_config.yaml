@@ -1,0 +1,254 @@
+# TAO Dataset Semantic Annotation Tool Configuration
+
+# Source-specific context (injected into prompts based on data source)
+# This helps the model understand the visual context of different data sources
+source_contexts:
+  ArgoVerse: "This is a street view video from a vehicle. Focus on traffic behavior, lanes, and vehicle interactions."
+  BDD: "This is a driving scene. Focus on road objects, pedestrians, and traffic conditions."
+  Charades: "This is an indoor home video. Focus on human-object interactions and household items."
+  LaSOT: "This is a single object tracking sequence. Focus intently on the target object's appearance changes."
+  YFCC100M: "This is a wild, unconstrained video. Expect varied quality and diverse subjects."
+  default: "This is a video scene."
+
+# Model settings (same as BenSMOT)
+model:
+  name: "qwen3-vl:32b"
+  base_url: "http://localhost:11434"
+  timeout: 240  # seconds (increased for large model and complex scenes)
+  max_retries: 3
+
+# Data settings
+data:
+  root_dir: "D:/yujw_Projects/SMOT/TAO"
+  output_dir: "D:/yujw_Projects/SMOT/Expression/TAO"  # Output directory for annotations
+  splits: ["train", "val"]
+
+  # TAO annotation file paths (relative to root_dir)
+  annotations:
+    train: "TAOLabels/TAO_train/gt/gt.json"
+    val: "TAOLabels/TAO_val/gt/gt.json"
+
+  # Frame directory paths (relative to root_dir)
+  frames:
+    train: "1-TAO_TRAIN/frames/train"
+    val: "2-TAO_VAL/frames/val"
+
+# Batch processing
+batch:
+  # Specify data sources to process (null = all)
+  # Available: ArgoVerse, BDD, Charades, LaSOT, YFCC100M
+  process_sources: null  # Process all data sources
+
+  # Maximum videos per run (null = unlimited)
+  max_videos_per_run: null
+
+# Annotation settings
+annotation:
+  # Separate sample counts for video and instance (to control image budget)
+  video_sample_frames: 10  # Video-level: 8-12 frames sufficient
+  instance_sample_frames: 5  # Instance-level: 4-6 frames (with crop, 3-4 is enough)
+  max_instance_images: 10  # Hard limit on total images per instance (including crops)
+  language: "en"
+
+# Batch processing settings - NEW STRATEGY
+batch_processing:
+  enabled: true  # Enable batch processing strategy
+
+  # Video-level batch configuration
+  video_level:
+    frames_per_batch: 10  # Frames to sample per batch
+    batch_overlap: 2  # Overlap frames between batches (for continuity)
+    total_batches: 8  # Total number of batches (8 × 10 = 80 frames coverage)
+
+  # Instance-level batch configuration
+  instance_level:
+    frames_per_batch: 5  # Frames to sample per batch
+    batch_overlap: 1  # Overlap frames between batches
+    total_batches: 6  # Total number of batches (6 × 5 = 30 frames coverage)
+
+  # Synthesis configuration
+  synthesis:
+    method: "llm"  # Use LLM for synthesis
+    model: "qwen3-vl:32b"  # Use same model's text capability
+    timeout: 360  # Timeout for synthesis (seconds) - increased for long batch synthesis
+    preserve_details: true  # Preserve detailed information
+    max_length: 500  # Maximum description length (words)
+
+  # Intermediate file configuration
+  save_batch_descriptions: true  # Save batch descriptions for debugging
+  batch_desc_dir: "batch_descriptions"  # Directory name for batch descriptions
+
+  # Existing file handling
+  skip_existing: true  # Skip videos with existing descriptions (set to false to force re-annotation)
+
+# Visual grounding settings
+grounding:
+  # Enable drawing bounding boxes on frames
+  draw_bbox: true
+
+  # Box style settings
+  bbox_thickness: 3
+  font_scale: 0.6
+
+  # Label drawing control (to prevent semantic pollution)
+  video_level_draw_labels: false  # Video: no labels
+  instance_level_draw_labels: false  # Instance: no labels
+  instance_target_only_bbox: true  # Instance: ONLY draw target's box, not other objects
+
+  # Target crop settings (to reduce binding drift)
+  enable_target_crop: true
+  crop_padding_ratio: 0.3  # 30% padding around bbox
+  # Smart crop: only generate crop when target is small
+  smart_crop_threshold: 0.05  # Only crop when bbox_area/image_area < 5% (raised from 2%)
+
+  # Color palette for different tracks (BGR format)
+  # Each track gets a unique color from this palette
+  colors:
+    - [0, 0, 255]      # Red
+    - [0, 255, 0]      # Green
+    - [255, 0, 0]      # Blue
+    - [0, 255, 255]    # Yellow
+    - [255, 0, 255]    # Magenta
+    - [255, 255, 0]    # Cyan
+    - [128, 0, 255]    # Orange
+    - [255, 128, 0]    # Light Blue
+    - [0, 128, 255]    # Gold
+    - [128, 255, 0]    # Spring Green
+
+# Quality control settings
+quality_control:
+  enable_validation: true
+  enable_rewrite: true
+  max_rewrite_attempts: 2  # Try rewrite up to 2 times before giving up
+
+  # Validation rules
+  min_sentences: 2
+  max_sentences: 4
+  forbid_numbering: true
+  forbid_absolute_claims: true  # Instance only: "only", "no other", etc.
+  forbid_frame_references: true  # "first frame", "in frame 3", etc.
+  forbid_label_references: true  # "labeled", "tagged", "highlighted", etc.
+
+  # Smart frame sampling (prioritize clear frames with temporal diversity)
+  smart_frame_sampling: true
+
+# Prompts for TAO - Optimized for SMOT discriminative descriptions
+# NOTE: Prompts avoid forbidden words (box, highlighted, thicker) and numbered lists
+prompts:
+  # Video-level prompt: Focus on tracking-relevant information
+  tao_video_caption: |
+    You are an expert video annotator for multi-object tracking. Describe the scene for tracking purposes.
+
+    Objects in this video:
+    {tracks_info}
+
+    Focus on: environment and lighting (location type, conditions, weather); camera characteristics (static, moving, handheld, viewpoint changes); crowdedness and occlusion (object density, frequent occlusions); tracking challenges (similar appearances, occlusions, lighting changes, motion blur).
+
+    CRITICAL REQUIREMENTS:
+    - Only describe what is visible; do not infer unseen events or intentions
+    - If uncertain, state explicitly (e.g., "appears to", "likely", "partially occluded")
+    - Write exactly 2-4 complete sentences in ONE paragraph
+    - NO bullet points, NO numbering, NO lists
+    - Do NOT mention any visual markers, annotations, or how objects are indicated
+    - Do NOT reference frame numbers (use "early/mid/late" if needed)
+    - Output ONLY the description in English; no preamble
+
+  # Instance-level prompt: Focus on DISCRIMINATIVE features
+  # NOTE: Target is indicated visually; prompt does not mention how
+  tao_instance_caption: |
+    You are an expert video annotator for multi-object tracking. The target object is indicated in the images. Do not mention how it is indicated.
+
+    Target category provided in metadata: {category_name} ({category_def})
+
+    IMPORTANT: If the visual appearance is more specific than the category name (e.g., metadata says "animal" but you see a "Golden Retriever"), describe the specific visual appearance. If the metadata seems inconsistent with the visual evidence, trust the visual evidence but describe it cautiously (e.g., "Visually appears to be a...").
+
+    Note: The target may be partially occluded or briefly disappear behind other objects during the sequence. Treat this as normal behavior and describe the visible portions.
+
+    Describe THIS SPECIFIC object with UNIQUE, DISCRIMINATIVE features that distinguish it from similar objects.
+
+    Focus on: unique visual features (specific colors, patterns, logos, text, damage marks, accessories); size and shape differences (relative size, distinctive shape); relative position in the scene (e.g., "in the left lane," "furthest from camera," "parked on the right side"); position pattern (where it appears, movement direction, speed); interactions (with other objects or environment); temporal changes (appearance or behavior changes).
+
+    CRITICAL REQUIREMENTS:
+    - Only describe what is visible; do not infer intentions or unseen events
+    - If uncertain, state explicitly (e.g., "appears to", "likely", "partially occluded")
+    - Write exactly 2-4 complete sentences in ONE paragraph
+    - NO bullet points, NO numbering, NO lists
+    - Be SPECIFIC - avoid generic descriptions if there are multiple similar objects
+    - Try to include 2-3 unique identifiers; if not possible due to resolution/occlusion, say so
+    - Do NOT use absolute uniqueness claims: "only", "no other", "unique in the scene", "sole"
+    - Use hedging: "appears to be", "as far as visible", "likely", "among visible objects"
+    - Do NOT mention any visual markers, annotations, or how the target is indicated
+    - Do NOT reference frame numbers (use "early/mid/late" if needed)
+    - Output ONLY the description in English; no preamble
+
+  # Rewrite prompt for quality control (text-only, no images)
+  # Video-level: 2-4 sentences
+  caption_rewrite_video: |
+    The following caption has formatting issues: {issues}
+
+    Original caption:
+    {caption}
+
+    Rewrite following these rules: write exactly 2-4 complete sentences in one paragraph; no bullet points, no numbering, no lists; do not use absolute uniqueness claims like "only", "no other", "unique in the scene"; use hedging like "appears to be", "as far as visible", "likely"; do not reference frame numbers (use "early/mid/late" if needed); do not mention any visual markers or annotations; keep the factual content but improve the format.
+
+    Output ONLY the rewritten caption, no preamble.
+
+  # Instance-level: 2-3 sentences (stricter for discriminative descriptions)
+  caption_rewrite_instance: |
+    The following caption has formatting issues: {issues}
+
+    Original caption:
+    {caption}
+
+    Rewrite following these rules: write exactly 2-3 complete sentences in one paragraph; no bullet points, no numbering, no lists; do not use absolute uniqueness claims like "only", "no other", "unique in the scene"; use hedging like "appears to be", "as far as visible", "likely"; do not reference frame numbers (use "early/mid/late" if needed); do not mention any visual markers or annotations; keep the factual content but improve the format.
+
+    Output ONLY the rewritten caption, no preamble.
+
+  # Video-level synthesis prompt (text-only, no images)
+  video_synthesis: |
+    You are given {num_batches} temporal descriptions of a video scene, each covering a different time period (separated by ---).
+    Synthesize them into a coherent 2-4 sentence description that captures:
+    - Overall environment and lighting conditions
+    - Camera characteristics and movement patterns
+    - Object density and occlusion patterns
+    - Tracking challenges across the entire video
+
+    Temporal descriptions (separated by ---):
+    {batch_descriptions}
+
+    CRITICAL REQUIREMENTS:
+    - Write exactly 2-4 complete sentences in ONE paragraph
+    - NO bullet points, NO numbering, NO lists
+    - Preserve important details from all temporal segments
+    - Focus on consistent patterns and overall characteristics
+    - Do NOT reference batch numbers, segment numbers, or time periods explicitly
+    - Output ONLY the synthesized description in English; no preamble
+
+  # Instance-level synthesis prompt (text-only, no images)
+  instance_synthesis: |
+    You are given {num_batches} temporal descriptions of a tracked object, each covering a different time period (separated by ---).
+    Synthesize them into a coherent 2-3 sentence description that captures:
+    - Distinctive visual features (appearance, clothing, accessories)
+    - Size and shape characteristics
+    - MOVEMENT PATTERN (trajectory, speed, stopping/starting) - this is KEY to distinguishing similar objects
+    - Position changes and spatial relationships
+    - Interactions with other objects
+    - Temporal changes in appearance or behavior
+
+    Temporal descriptions (separated by ---):
+    {batch_descriptions}
+
+    CRITICAL REQUIREMENTS:
+    - Write exactly 2-3 complete sentences in ONE paragraph
+    - NO bullet points, NO numbering, NO lists
+    - Provide 2-3 unique identifiers; avoid absolute uniqueness claims
+    - Use hedging: "appears to be", "as far as visible", "likely"
+    - Preserve discriminative details from all temporal segments
+    - Do NOT reference batch numbers, segment numbers, or time periods explicitly
+    - Output ONLY the synthesized description in English; no preamble
+
+# Processing settings
+processing:
+  log_level: "INFO"
+  save_progress: true
+  progress_file: "tao_annotation_progress.json"

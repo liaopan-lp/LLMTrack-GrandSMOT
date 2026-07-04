@@ -352,6 +352,7 @@ class GroundingDINO(DINO):
                  lmm_image_loss_weight=1.0,
                  lmm_connector=None,
                  lmm_connector_prefix='mm_projector',  # 'vision_projector.0'
+                 lmm_backend='qwen2',  # 'qwen2' | 'qwen3'/'onevision1_5' (LLaVA-OneVision-1.5 Qwen3-VL-4B)
                  pretrain_ckpt=None,
                  freeze_backbone=False,
                  freeze_lm=False,
@@ -384,6 +385,7 @@ class GroundingDINO(DINO):
         self._special_tokens = '. '
         self.use_autocast = use_autocast
         self.lmm = lmm
+        self.lmm_backend = lmm_backend
         self.lmm_max_token_length = lmm_max_token_length
         self.lmm_layers = lmm_layers
         self.lmm_region_loss_weight = lmm_region_loss_weight
@@ -415,12 +417,18 @@ class GroundingDINO(DINO):
             state_dict = torch.load(pretrain_ckpt, 'cpu')['state_dict']
             msg = self.load_state_dict(state_dict, False)
         if lmm is not None:
-            from llava.model.language_model.llava_qwen import LlavaQwenForCausalLM
+            # Backend switch (see GroundingDINOTracking for details).
+            if lmm_backend in ('qwen3', 'onevision1_5'):
+                from llava.model.language_model.llava_onevision1_5 import \
+                    LLaVAOneVision1_5ForCausalLM as _LMMClass
+            else:
+                from llava.model.language_model.llava_qwen import \
+                    LlavaQwenForCausalLM as _LMMClass
             from llava.model.multimodal_projector.builder import vision_projector_with_pos_proj
             if fsdp:
-                self.lmm = LlavaQwenForCausalLM.from_pretrained(lmm)
+                self.lmm = _LMMClass.from_pretrained(lmm)
             else:
-                self.lmm = LlavaQwenForCausalLM.from_pretrained(lmm).half()
+                self.lmm = _LMMClass.from_pretrained(lmm).half()
             self.lmm = checkpoint_wrapper(self.lmm)
             self.lmm.requires_grad_(False)
             self.lmm.config.use_cache = False
@@ -465,9 +473,15 @@ class GroundingDINO(DINO):
                 return {k.split(keyword + '.')[1]: v for k, v in weights.items() if keyword in k}
 
             vision_projector = vision_projector_with_pos_proj(self.lmm.config.hidden_size, [vision_projector])
-            mm_projector_weights = torch.load(lmm_connector, map_location='cpu')
-            if use_pretrained_projector:
-                vision_projector.load_state_dict(get_w(mm_projector_weights, lmm_connector_prefix))
+            # The classic-LLaVA (qwen2) backend loads an external mm_projector2.bin;
+            # the native-multimodal 1.5 (qwen3) backend ships no such file (its
+            # projector is the RicePatchMerger inside self.visual), so we leave
+            # these 256->hidden projection heads randomly initialized when
+            # lmm_connector is None.
+            if lmm_connector is not None:
+                mm_projector_weights = torch.load(lmm_connector, map_location='cpu')
+                if use_pretrained_projector:
+                    vision_projector.load_state_dict(get_w(mm_projector_weights, lmm_connector_prefix))
             # torch.nn.init.zeros_(vision_projector.pos_proj.weight)
             # torch.nn.init.zeros_(vision_projector.pos_proj.bias)
             if self.use_p5_input or self.use_p4_input:

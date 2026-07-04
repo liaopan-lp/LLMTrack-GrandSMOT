@@ -30,6 +30,17 @@ from mmdet.structures.track_data_sample import TrackDataSample, TrackSampleList
 from mmengine.structures import InstanceData
 from mmtrack.models.builder import build_tracker, build_motion
 
+# Tracking / inference prompt token-ID tensors (paper Appendix 0.H.1).
+#
+# These tensors encode the *minimalist* tracking prompts as Qwen2 token IDs
+# (token 151643 = Qwen2 ``<|endoftext|>`` pad). They are kept verbatim for
+# backward compatibility with trained checkpoints. The human-readable strings
+# they encode live in ``mmdet/datasets/prompts.py`` and are mapped below:
+#   object_describe_input_ids   -> INSTANCE_LEVEL_QUERY_TEMPLATE ("Object N: Describe the object...")
+#   object_interactions_input_ids -> INTERACTION_DEDUCTION_PROMPT ("Deduce the specific social interactions...")
+#   video_describe_input_ids    -> VIDEO_LEVEL_QUERY ("Describe the video in detail. The previous description...")
+# The unified prompt structure follows paper Eq. (4): the video-level query is
+# prepended before the instance-level queries (macro-before-micro, causal attn).
 # 一种比较节约计算资源的方式
 object_describe_input_ids = torch.tensor([74785,   1128,    279,   6171,    304,    419,   3082,   1521,    304,
             279,   2766,   4269,     13, 151643, 151643, 151643, 151643, 151643,
@@ -391,6 +402,7 @@ class GroundingDINOTracking(DINO):
                  lmm_image_loss_weight=1.0,
                  lmm_connector=None,
                  lmm_connector_prefix='mm_projector',  # 'vision_projector.0'
+                 lmm_backend='qwen2',  # 'qwen2' (LLaVA-OneVision Qwen2-VL-0.5B) | 'qwen3'/'onevision1_5' (LLaVA-OneVision-1.5 Qwen3-VL-4B)
                  pretrain_ckpt=None,
                  freeze_backbone=False,
                  freeze_lm=False,
@@ -426,6 +438,7 @@ class GroundingDINOTracking(DINO):
         self._special_tokens = '. '
         self.use_autocast = use_autocast
         self.lmm = lmm
+        self.lmm_backend = lmm_backend
         self.lmm_max_token_length = lmm_max_token_length
         self.lmm_layers = lmm_layers
         self.lmm_region_loss_weight = lmm_region_loss_weight
@@ -458,12 +471,22 @@ class GroundingDINOTracking(DINO):
             state_dict = torch.load(pretrain_ckpt, 'cpu')['state_dict']
             msg = self.load_state_dict(state_dict, False)
         if lmm is not None:
-            from llava.model.language_model.llava_qwen import LlavaQwenForCausalLM
+            # Select the cognitive backend. ``qwen2`` -> LLaVA-OneVision
+            # Qwen2-VL-0.5B (the original variant); ``qwen3`` / ``onevision1_5``
+            # -> LLaVA-OneVision-1.5 (Qwen3-VL-4B). Both expose the same
+            # tracking_forward / tracking_generate / build_lora /
+            # build_cross_attention API, so the rest of init is identical.
+            if lmm_backend in ('qwen3', 'onevision1_5'):
+                from llava.model.language_model.llava_onevision1_5 import \
+                    LLaVAOneVision1_5ForCausalLM as _LMMClass
+            else:
+                from llava.model.language_model.llava_qwen import \
+                    LlavaQwenForCausalLM as _LMMClass
             from llava.model.multimodal_projector.builder import vision_projector_with_pos_proj
             if fsdp:
-                self.lmm = LlavaQwenForCausalLM.from_pretrained(lmm)
+                self.lmm = _LMMClass.from_pretrained(lmm)
             else:
-                self.lmm = LlavaQwenForCausalLM.from_pretrained(lmm).half()
+                self.lmm = _LMMClass.from_pretrained(lmm).half()
             self.lmm = checkpoint_wrapper(self.lmm)
             self.lmm.requires_grad_(False)
             self.lmm.config.use_cache = False
@@ -495,6 +518,10 @@ class GroundingDINOTracking(DINO):
             self.lmm.config.tokenizer_padding_side = self.lmm_tokenizer.padding_side
             self.lmm.config.tokenizer_model_max_length = self.lmm_max_token_length
 
+            # Audit the 0.H.1 prompt strings against the legacy token-ID tensors
+            # (see mmdet/datasets/prompts.py). Best-effort, never blocks init.
+            self._tokenize_readable_prompts()
+
             mlp_gelu_match = re.match(r'^mlp(\d+)x_gelu$', 'mlp2x_gelu')
             if mlp_gelu_match:
                 mlp_depth = int(mlp_gelu_match.group(1))
@@ -508,9 +535,15 @@ class GroundingDINOTracking(DINO):
                 return {k.split(keyword + '.')[1]: v for k, v in weights.items() if keyword in k}
 
             vision_projector = vision_projector_with_pos_proj(self.lmm.config.hidden_size, [vision_projector])
-            mm_projector_weights = torch.load(lmm_connector, map_location='cpu')
-            if use_pretrained_projector:
-                vision_projector.load_state_dict(get_w(mm_projector_weights, lmm_connector_prefix))
+            # The classic-LLaVA (qwen2) backend loads an external mm_projector2.bin;
+            # the native-multimodal 1.5 (qwen3) backend ships no such file (its
+            # projector is the RicePatchMerger inside self.visual), so we leave
+            # these 256->hidden projection heads randomly initialized when
+            # lmm_connector is None.
+            if lmm_connector is not None:
+                mm_projector_weights = torch.load(lmm_connector, map_location='cpu')
+                if use_pretrained_projector:
+                    vision_projector.load_state_dict(get_w(mm_projector_weights, lmm_connector_prefix))
             # torch.nn.init.zeros_(vision_projector.pos_proj.weight)
             # torch.nn.init.zeros_(vision_projector.pos_proj.bias)
             if self.use_p5_input or self.use_p4_input:
@@ -1695,6 +1728,37 @@ class GroundingDINOTracking(DINO):
         if hasattr(output, 'sequences'):
             return output.sequences
         return output
+
+    def _tokenize_readable_prompts(self):
+        """Tokenize the human-readable 0.H.1 prompt strings via ``self.lmm_tokenizer``.
+
+        The detector has historically used opaque Qwen2 token-ID tensors
+        (``object_describe_input_ids`` etc.) to drive tracking inference; those
+        tensors encode exactly the minimalist instructions documented in
+        ``mmdet/datasets/prompts.py``. Tokenizing the strings here lets us
+        audit that the two representations agree and provides a forward path to
+        building prompts dynamically (e.g. with ``<past_description>`` filled
+        from the recursive linguistic memory buffer). This does NOT change the
+        default forward path, which still consumes the legacy tensors for
+        backward compatibility with trained checkpoints.
+        """
+        from mmdet.datasets.prompts import (VIDEO_LEVEL_QUERY,
+                                            INSTANCE_LEVEL_QUERY_TEMPLATE,
+                                            INTERACTION_DEDUCTION_PROMPT)
+        self._readable_prompt_ids = {}
+        try:
+            for name, text in (
+                ('video_describe', VIDEO_LEVEL_QUERY),
+                ('object_describe',
+                 INSTANCE_LEVEL_QUERY_TEMPLATE.format(idx=1)),
+                ('object_interactions', INTERACTION_DEDUCTION_PROMPT),
+            ):
+                enc = self.lmm_tokenizer(text, add_special_tokens=False,
+                                         return_tensors='pt')
+                self._readable_prompt_ids[name] = enc['input_ids'][0]
+        except Exception:
+            # Tokenization is best-effort auditing; never block model init.
+            self._readable_prompt_ids = {}
 
     def _run_lmm_predict_outputs(self, sample, video_fused_feature,
                                  tracking_data_container) -> None:

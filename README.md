@@ -21,6 +21,24 @@ Multi-object tracking is moving from pure geometric association toward **semanti
 
 Detailed numbers and checkpoints will be aligned with the camera-ready paper and hosting (e.g., Hugging Face / ModelScope). Please refer to [arXiv:2601.06550](https://arxiv.org/abs/2601.06550) for current results.
 
+The framework supports two cognitive backends, selectable per-config via the `lmm_backend` field on the detector:
+
+| Backend | Model | Config |
+|---------|-------|--------|
+| `qwen2` (default) | LLaVA-OneVision (Qwen2-VL-0.5B) | `configs/grounding_dino_swin_t_tracking.py` |
+| `qwen3` / `onevision1_5` | LLaVA-OneVision-1.5 (Qwen3-VL-4B) | `configs/grounding_dino_swin_t_tracking_qwen3.py` |
+
+Both backends expose the same `tracking_forward` / `tracking_generate` / `build_lora` / `build_cross_attention` API, so the detector, LoRA/PLoRA injection, and MSDeformAttn cross-attention wiring are identical across them. To use the 1.5 (4B) backend, download it first:
+
+```bash
+python download_ov15.py                 # or, for China users:
+HF_ENDPOINT=https://hf-mirror.com python download_ov15.py
+```
+
+### 2.1 Prompts
+
+All prompts (tracking/inference, dataset generation, and GPT-4o evaluation) are documented in **[PROMPTS.md](PROMPTS.md)**, with verbatim strings in-code (`mmdet/datasets/prompts.py` for 0.H.1 tracking prompts; `eval_tracking/gpt4o_eval.py` for the 0.H.3/0.H.4 GPT-4o judge). Dataset-generation prompts already live under `dataset_generation/`.
+
 ### 3 Experiment Environment
 
 Other versions may work; this is a known-good stack.
@@ -71,6 +89,7 @@ Adjust paths to your machine; this matches the style of the tracking config:
 |   |-- bert-base-uncased
 |   |-- siglip-so400m-patch14-384
 |   |-- my_llava-onevision-qwen2-0.5b-ov-2
+|   |-- LLaVA-OneVision-1.5-4B-Instruct      # optional 4B backend (download_ov15.py)
 |   |-- mm_grounding_dino
 |   |   |-- grounding_dino_swin-t_pretrain_obj365_goldg_grit9m_v3det_20231204_095047-b448804b.pth
 |-- data
